@@ -26,6 +26,7 @@ export default function App() {
     let cancelled = false
     let pinching = false
     let last: { x: number; y: number } | null = null
+        let openSince = 0
         const smoothX = new OneEuroFilter()
     const smoothY = new OneEuroFilter()
 
@@ -55,6 +56,7 @@ export default function App() {
           last = null
                     smoothX.reset()
           smoothY.reset()
+                    openSince = 0
         } else {
           const point = (i: number) => ({ x: hand[i].x * w, y: hand[i].y * h })
           const distance = (a: { x: number; y: number }, b: { x: number; y: number }) =>
@@ -72,21 +74,49 @@ export default function App() {
             x: smoothX.filter((thumb.x + index.x) / 2, now),
             y: smoothY.filter((thumb.y + index.y) / 2, now),
           }
-          if (pinching && last) {
-            inkCtx.beginPath()
-            inkCtx.moveTo(last.x, last.y)
-            inkCtx.lineTo(pen.x, pen.y)
-            inkCtx.strokeStyle = '#22d3ee'
-            inkCtx.lineWidth = 6
-            inkCtx.lineCap = 'round'
-            inkCtx.stroke()
-          }
-          last = pinching ? pen : null
+          // A finger is straight if its tip is farther from the wrist than its middle joint
+          const straight = (tip: number) =>
+            distance(point(tip), point(0)) > distance(point(tip - 2), point(0)) * 1.15
+          const openPalm = !pinching && [8, 12, 16, 20].every(straight)
+          if (!openPalm) openSince = 0
+          else if (!openSince) openSince = now
+          // Hold the palm open briefly so releasing a pinch doesn't erase
+          const erasing = openPalm && now - openSince > 500
 
-          ctx.beginPath()
-          ctx.arc(pen.x, pen.y, pinching ? 6 : 10, 0, Math.PI * 2)
-          ctx.fillStyle = pinching ? '#f472b6' : '#22d3ee'
-          ctx.fill()
+          if (erasing) {
+            const palm = point(9)
+            const radius = distance(point(0), palm) * 0.7
+
+            inkCtx.save()
+            inkCtx.globalCompositeOperation = 'destination-out'
+            inkCtx.beginPath()
+            inkCtx.arc(palm.x, palm.y, radius, 0, Math.PI * 2)
+            inkCtx.fill()
+            inkCtx.restore()
+            last = null
+
+            ctx.beginPath()
+            ctx.arc(palm.x, palm.y, radius, 0, Math.PI * 2)
+            ctx.strokeStyle = '#ffffff'
+            ctx.lineWidth = 3
+            ctx.stroke()
+          } else {
+            if (pinching && last) {
+              inkCtx.beginPath()
+              inkCtx.moveTo(last.x, last.y)
+              inkCtx.lineTo(pen.x, pen.y)
+              inkCtx.strokeStyle = '#22d3ee'
+              inkCtx.lineWidth = 6
+              inkCtx.lineCap = 'round'
+              inkCtx.stroke()
+            }
+            last = pinching ? pen : null
+
+            ctx.beginPath()
+            ctx.arc(pen.x, pen.y, pinching ? 6 : 10, 0, Math.PI * 2)
+            ctx.fillStyle = pinching ? '#f472b6' : '#22d3ee'
+            ctx.fill()
+          }
         }
       }
       frameId = requestAnimationFrame(detect)
