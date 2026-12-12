@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision'
 import { OneEuroFilter } from './oneEuro'
+import { HEIGHT, SYNC_URL, WIDTH, useBoard } from './board'
+import SharePanel from './SharePanel'
 import './App.css'
 
 const WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0/wasm'
@@ -12,7 +14,7 @@ const SIZES = [4, 8, 16]
 
 type Point = { x: number; y: number }
 type Mode = 'idle' | 'hover' | 'draw' | 'erase'
-type Phase = 'welcome' | 'loading' | 'live'
+type Phase = 'welcome' | 'watching' | 'loading' | 'live'
 
 const MODE_LABEL: Record<Mode, string> = {
   idle: 'Show your hand',
@@ -25,7 +27,7 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement>(null)
   const inkRef = useRef<HTMLCanvasElement>(null)
   const cursorRef = useRef<HTMLCanvasElement>(null)
-  const history = useRef<ImageData[]>([])
+  const { startStroke, addPoint, undo, clear, connected, people } = useBoard(inkRef)
 
   const [phase, setPhase] = useState<Phase>('welcome')
   const [error, setError] = useState('')
@@ -33,32 +35,13 @@ export default function App() {
   const [color, setColor] = useState(COLORS[0])
   const [size, setSize] = useState(SIZES[1])
   const [showCamera, setShowCamera] = useState(true)
+  const [sharing, setSharing] = useState(false)
 
   // Refs let the animation loop read the latest brush without restarting the camera
   const brush = useRef({ color, size })
   useEffect(() => {
     brush.current = { color, size }
   }, [color, size])
-
-  const saveSnapshot = useCallback(() => {
-    const ink = inkRef.current
-    const ctx = ink?.getContext('2d')
-    if (!ink || !ctx || !ink.width) return
-    history.current.push(ctx.getImageData(0, 0, ink.width, ink.height))
-    if (history.current.length > 20) history.current.shift()
-  }, [])
-
-  const undo = useCallback(() => {
-    const previous = history.current.pop()
-    if (previous) inkRef.current?.getContext('2d')?.putImageData(previous, 0, 0)
-  }, [])
-
-  function clearAll() {
-    const ink = inkRef.current
-    if (!ink) return
-    saveSnapshot()
-    ink.getContext('2d')?.clearRect(0, 0, ink.width, ink.height)
-  }
 
   function download() {
     const ink = inkRef.current
@@ -89,7 +72,12 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [undo])
 
-  const started = phase !== 'welcome'
+  function startCamera() {
+    setError('')
+    setPhase('loading')
+  }
+
+  const started = phase === 'loading' || phase === 'live'
 
   useEffect(() => {
     if (!started) return
@@ -101,7 +89,7 @@ export default function App() {
     let pointedAt = -Infinity
     let wasErasing = false
     let openSince = 0
-    let last: Point | null = null
+    let wasDrawing = false
     const smoothX = new OneEuroFilter()
     const smoothY = new OneEuroFilter()
 
@@ -109,36 +97,35 @@ export default function App() {
       frameId = requestAnimationFrame(detect)
       const video = videoRef.current
       const cursor = cursorRef.current
-      const ink = inkRef.current
       const ctx = cursor?.getContext('2d')
-      const inkCtx = ink?.getContext('2d', { willReadFrequently: true })
-      if (!video || !cursor || !ink || !ctx || !inkCtx || !landmarker) return
+      if (!video || !ctx || !landmarker) return
       if (video.readyState < 2 || video.currentTime === lastTime) return
       lastTime = video.currentTime
 
-      const w = video.videoWidth
-      const h = video.videoHeight
-      for (const c of [cursor, ink]) {
-        if (c.width !== w) c.width = w
-        if (c.height !== h) c.height = h
-      }
+      // Map camera coordinates onto the board the same way CSS "cover" crops the video
+      const scale = Math.max(WIDTH / video.videoWidth, HEIGHT / video.videoHeight)
+      const w = video.videoWidth * scale
+      const h = video.videoHeight * scale
 
       const now = performance.now()
       const hand = landmarker.detectForVideo(video, now).landmarks[0]
-      ctx.clearRect(0, 0, w, h)
+      ctx.clearRect(0, 0, WIDTH, HEIGHT)
 
       if (!hand) {
         pointedAt = -Infinity
         wasErasing = false
         openSince = 0
-        last = null
+        wasDrawing = false
         smoothX.reset()
         smoothY.reset()
         setMode('idle')
         return
       }
 
-      const point = (i: number): Point => ({ x: hand[i].x * w, y: hand[i].y * h })
+      const point = (i: number): Point => ({
+        x: hand[i].x * w - (w - WIDTH) / 2,
+        y: hand[i].y * h - (h - HEIGHT) / 2,
+      })
       const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y)
       // A finger is straight if its tip is farther from the wrist than its middle joint
       const straight = (tip: number) =>
@@ -160,16 +147,10 @@ export default function App() {
       const { color, size } = brush.current
 
       if (erasing) {
-        if (!wasErasing) saveSnapshot()
         const palm = point(9)
         const radius = distance(point(0), palm) * 0.7
-        inkCtx.save()
-        inkCtx.globalCompositeOperation = 'destination-out'
-        inkCtx.beginPath()
-        inkCtx.arc(palm.x, palm.y, radius, 0, Math.PI * 2)
-        inkCtx.fill()
-        inkCtx.restore()
-        last = null
+        if (wasErasing) addPoint(palm.x, palm.y)
+        else startStroke(palm.x, palm.y, '#000000', radius * 2, true)
 
         ctx.beginPath()
         ctx.arc(palm.x, palm.y, radius, 0, Math.PI * 2)
@@ -180,19 +161,9 @@ export default function App() {
         ctx.setLineDash([])
       } else {
         if (drawing) {
-          if (!last) saveSnapshot()
-          const from = last ?? pen
-          inkCtx.beginPath()
-          inkCtx.moveTo(from.x, from.y)
-          inkCtx.lineTo(pen.x, pen.y)
-          inkCtx.strokeStyle = color
-          inkCtx.lineWidth = size
-          inkCtx.lineCap = 'round'
-          inkCtx.shadowColor = color
-          inkCtx.shadowBlur = size
-          inkCtx.stroke()
+          if (wasDrawing) addPoint(pen.x, pen.y)
+          else startStroke(pen.x, pen.y, color, size)
         }
-        last = drawing ? pen : null
 
         ctx.beginPath()
         ctx.arc(pen.x, pen.y, drawing ? size / 2 + 2 : size / 2 + 8, 0, Math.PI * 2)
@@ -205,6 +176,7 @@ export default function App() {
         }
       }
       wasErasing = erasing
+      wasDrawing = drawing && !erasing
       setMode(erasing ? 'erase' : drawing ? 'draw' : 'hover')
     }
 
@@ -249,7 +221,7 @@ export default function App() {
       landmarker?.close()
       stream?.getTracks().forEach((t) => t.stop())
     }
-  }, [started, saveSnapshot])
+  }, [started, startStroke, addPoint])
 
   return (
     <main className="app">
@@ -258,21 +230,28 @@ export default function App() {
           <span className="logo-dot" />
           AirCanvas
         </div>
-        {phase === 'live' && (
-          <div className={`status status-${mode}`} role="status">
-            {MODE_LABEL[mode]}
-          </div>
-        )}
+        <div className="group">
+          {phase === 'live' && (
+            <div className={`status status-${mode}`} role="status">
+              {MODE_LABEL[mode]}
+            </div>
+          )}
+          {SYNC_URL && (
+            <button className="status" onClick={() => setSharing((v) => !v)}>
+              {connected ? `Invite · ${people} here` : 'Connecting…'}
+            </button>
+          )}
+        </div>
       </header>
 
       <div className="stage">
         <div className="mirror">
           <video ref={videoRef} className={showCamera ? '' : 'dim'} autoPlay playsInline muted />
-          <canvas ref={inkRef} />
-          <canvas ref={cursorRef} />
+          <canvas ref={inkRef} width={WIDTH} height={HEIGHT} />
+          <canvas ref={cursorRef} width={WIDTH} height={HEIGHT} />
         </div>
 
-        {phase !== 'live' && (
+        {(phase === 'welcome' || phase === 'loading') && (
           <div className="overlay">
             <h1>
               Draw in <em>thin air.</em>
@@ -281,13 +260,15 @@ export default function App() {
             <button
               className="primary"
               disabled={phase === 'loading'}
-              onClick={() => {
-                setError('')
-                setPhase('loading')
-              }}
+              onClick={startCamera}
             >
               {phase === 'loading' ? 'Warming up…' : 'Start drawing'}
             </button>
+            {SYNC_URL && phase === 'welcome' && (
+              <button className="link" onClick={() => setPhase('watching')}>
+                Just watch
+              </button>
+            )}
             {error && <p className="error">{error}</p>}
             <ul className="guide">
               <li><b>☝️ One finger</b>to draw</li>
@@ -298,7 +279,9 @@ export default function App() {
         )}
       </div>
 
-      {phase === 'live' && (
+      {sharing && <SharePanel onClose={() => setSharing(false)} />}
+
+      {(phase === 'live' || phase === 'watching') && (
         <nav className="toolbar" aria-label="Drawing tools">
           <div className="group">
             {COLORS.map((c) => (
@@ -327,10 +310,14 @@ export default function App() {
           </div>
           <div className="group">
             <button onClick={undo}>Undo</button>
-            <button onClick={clearAll}>Clear</button>
-            <button onClick={() => setShowCamera((v) => !v)}>
-              {showCamera ? 'Hide camera' : 'Show camera'}
-            </button>
+            <button onClick={clear}>Clear</button>
+            {phase === 'watching' ? (
+              <button onClick={startCamera}>Start camera</button>
+            ) : (
+              <button onClick={() => setShowCamera((v) => !v)}>
+                {showCamera ? 'Hide camera' : 'Show camera'}
+              </button>
+            )}
             <button onClick={download}>Save</button>
           </div>
         </nav>
