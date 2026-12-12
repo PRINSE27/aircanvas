@@ -3,9 +3,23 @@ main {
   padding: 16px;
 }
 
-.camera {
+.stage {
+  position: relative;
   width: 640px;
   max-width: 100%;
+  margin: 0 auto;
+  transform: scaleX(-1); /* mirror video and dot together */
+}
+
+.stage video {
+  display: block;
+  width: 100%;
   border-radius: 12px;
-  transform: scaleX(-1); /* mirror view */
+}
+
+.stage canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
 }
