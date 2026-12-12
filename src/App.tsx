@@ -8,8 +8,14 @@ const MODEL_URL =
 
 export default function App() {
   const videoRef = useRef<HTMLVideoElement>(null)
-  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const canvasRef = useRef<HTMLCanvasElement>(null) // cursor layer
+  const inkRef = useRef<HTMLCanvasElement>(null) // drawing layer
   const [status, setStatus] = useState('Loading...')
+
+  function clearDrawing() {
+    const ink = inkRef.current
+    ink?.getContext('2d')?.clearRect(0, 0, ink.width, ink.height)
+  }
 
   useEffect(() => {
     let stream: MediaStream | undefined
@@ -17,26 +23,61 @@ export default function App() {
     let frameId = 0
     let lastTime = -1
     let cancelled = false
+    let pinching = false
+    let last: { x: number; y: number } | null = null
 
     function detect() {
       const video = videoRef.current
       const canvas = canvasRef.current
+      const ink = inkRef.current
       const ctx = canvas?.getContext('2d')
+      const inkCtx = ink?.getContext('2d')
 
       // Only process new video frames
-      if (video && canvas && ctx && landmarker && video.readyState >= 2 && video.currentTime !== lastTime) {
+      if (video && canvas && ink && ctx && inkCtx && landmarker && video.readyState >= 2 && video.currentTime !== lastTime) {
         lastTime = video.currentTime
-        if (canvas.width !== video.videoWidth) canvas.width = video.videoWidth
-        if (canvas.height !== video.videoHeight) canvas.height = video.videoHeight
+        const w = video.videoWidth
+        const h = video.videoHeight
+        // Resizing clears a canvas, so only do it when the size changes
+        for (const c of [canvas, ink]) {
+          if (c.width !== w) c.width = w
+          if (c.height !== h) c.height = h
+        }
 
-        const result = landmarker.detectForVideo(video, performance.now())
-        ctx.clearRect(0, 0, canvas.width, canvas.height)
+        const hand = landmarker.detectForVideo(video, performance.now()).landmarks[0]
+        ctx.clearRect(0, 0, w, h)
 
-        const tip = result.landmarks[0]?.[8] // point 8 = index fingertip
-        if (tip) {
+        if (!hand) {
+          pinching = false
+          last = null
+        } else {
+          const point = (i: number) => ({ x: hand[i].x * w, y: hand[i].y * h })
+          const distance = (a: { x: number; y: number }, b: { x: number; y: number }) =>
+            Math.hypot(a.x - b.x, a.y - b.y)
+
+          const thumb = point(4)
+          const index = point(8)
+          // Divide by palm size so it works near or far from the camera
+          const ratio = distance(thumb, index) / distance(point(0), point(9))
+          // Two thresholds stop the pen flickering on and off
+          pinching = pinching ? ratio < 0.45 : ratio < 0.3
+
+          const pen = { x: (thumb.x + index.x) / 2, y: (thumb.y + index.y) / 2 }
+
+          if (pinching && last) {
+            inkCtx.beginPath()
+            inkCtx.moveTo(last.x, last.y)
+            inkCtx.lineTo(pen.x, pen.y)
+            inkCtx.strokeStyle = '#22d3ee'
+            inkCtx.lineWidth = 6
+            inkCtx.lineCap = 'round'
+            inkCtx.stroke()
+          }
+          last = pinching ? pen : null
+
           ctx.beginPath()
-          ctx.arc(tip.x * canvas.width, tip.y * canvas.height, 10, 0, Math.PI * 2)
-          ctx.fillStyle = '#22d3ee'
+          ctx.arc(pen.x, pen.y, pinching ? 6 : 10, 0, Math.PI * 2)
+          ctx.fillStyle = pinching ? '#f472b6' : '#22d3ee'
           ctx.fill()
         }
       }
@@ -66,7 +107,7 @@ export default function App() {
           return
         }
         landmarker = model
-        setStatus('Raise your index finger')
+        setStatus('Pinch thumb and index finger to draw')
         detect()
       } catch (err) {
         console.error(err)
@@ -90,8 +131,10 @@ export default function App() {
       <p>{status}</p>
       <div className="stage">
         <video ref={videoRef} autoPlay playsInline muted />
+        <canvas ref={inkRef} />
         <canvas ref={canvasRef} />
       </div>
+      <button onClick={clearDrawing}>Clear</button>
     </main>
   )
 }
