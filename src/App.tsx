@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision'
+import { OneEuroFilter } from './oneEuro'
 import './App.css'
 
 const WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0/wasm'
@@ -25,6 +26,8 @@ export default function App() {
     let cancelled = false
     let pinching = false
     let last: { x: number; y: number } | null = null
+        const smoothX = new OneEuroFilter()
+    const smoothY = new OneEuroFilter()
 
     function detect() {
       const video = videoRef.current
@@ -50,6 +53,8 @@ export default function App() {
         if (!hand) {
           pinching = false
           last = null
+                    smoothX.reset()
+          smoothY.reset()
         } else {
           const point = (i: number) => ({ x: hand[i].x * w, y: hand[i].y * h })
           const distance = (a: { x: number; y: number }, b: { x: number; y: number }) =>
@@ -62,8 +67,11 @@ export default function App() {
           // Two thresholds stop the pen flickering on and off
           pinching = pinching ? ratio < 0.45 : ratio < 0.3
 
-          const pen = { x: (thumb.x + index.x) / 2, y: (thumb.y + index.y) / 2 }
-
+          const now = performance.now()
+          const pen = {
+            x: smoothX.filter((thumb.x + index.x) / 2, now),
+            y: smoothY.filter((thumb.y + index.y) / 2, now),
+          }
           if (pinching && last) {
             inkCtx.beginPath()
             inkCtx.moveTo(last.x, last.y)
